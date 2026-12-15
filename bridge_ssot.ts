@@ -1,6 +1,5 @@
 import { createInterface } from "node:readline";
 
-// 変化があったティックのみ通すか（デフォルト: 0 = 全件出力, 1 = 価格変動時のみ出力）
 const MIN_CHANGE_ONLY = process.env.MIN_CHANGE_ONLY === "1";
 
 interface CrossQuoteEvent {
@@ -14,28 +13,27 @@ interface CrossQuoteEvent {
   brokers: Record<string, { bid: number; ask: number; spread: number }>;
 }
 
-// ssot-anchor (01_EXTRACT/adapter) 向け統一 RawSignal スキーマ
-interface RawSignal {
-  source: string;
-  venue: string;
-  symbol: string;
-  timestamp: number;
-  bid: number;
-  ask: number;
-  mid: number;
-  spread: number;
-  meta: {
-    triggerBroker: string;
-    bestBidBroker: string;
-    bestAskBroker: string;
-    crossSpread: number;
-    arbitrageGap: boolean;
-    brokerCount: number;
-    quotes: Record<string, { bid: number; ask: number; spread: number }>;
-  };
+// ~/ssot-anchor/01_EXTRACT/adapter.ts の BrokerRawTick に完全準拠
+interface BrokerRawTick {
+  readonly src?: string;
+  readonly symbol: string;
+  readonly price: number;
+  readonly bidSize?: number;
+  readonly askSize?: number;
+  readonly tradeVol?: number;
+  readonly corrScore?: number;
+  readonly aggressiveSide?: "LIQ_CASCADE" | "INSTITUTIONAL" | "HEDGE" | "RETAIL";
+  readonly sessionOverride?: string;
+  readonly deadlineMs?: number;
 }
 
-const lastMidBySymbol = new Map<string, number>();
+const lastPriceBySymbol = new Map<string, number>();
+
+function mapSymbolAlias(sym: string): string {
+  // adapter.ts 側の標準表記に合わせる変換（例: USTEC -> US100）
+  if (sym === "USTEC" || sym === "NAS100") return "US100";
+  return sym;
+}
 
 async function main() {
   const rl = createInterface({
@@ -56,37 +54,46 @@ async function main() {
 
     if (ev.type !== "CROSS_QUOTE") continue;
 
-    const mid = Number(((ev.bestBid.price + ev.bestAsk.price) / 2).toFixed(6));
+    const symbol = mapSymbolAlias(ev.symbol);
+    const price = Number(((ev.bestBid.price + ev.bestAsk.price) / 2).toFixed(6));
 
     if (MIN_CHANGE_ONLY) {
-      const prevMid = lastMidBySymbol.get(ev.symbol);
-      if (prevMid === mid) continue;
-      lastMidBySymbol.set(ev.symbol, mid);
+      const prev = lastPriceBySymbol.get(symbol);
+      if (prev === price) continue;
     }
 
-    const signal: RawSignal = {
-      source: "ctrader_openapi",
-      venue: `${ev.bestBid.broker}|${ev.bestAsk.broker}`,
-      symbol: ev.symbol,
-      timestamp: ev.ts,
-      bid: ev.bestBid.price,
-      ask: ev.bestAsk.price,
-      mid,
-      spread: ev.crossSpread,
-      meta: {
-        triggerBroker: ev.triggerBroker,
-        bestBidBroker: ev.bestBid.broker,
-        bestAskBroker: ev.bestAsk.broker,
-        crossSpread: ev.crossSpread,
-        // crossSpread < 0 はブローカー間で買い値より高い売り値が提示されている裁定ギャップ状態
-        arbitrageGap: ev.crossSpread < 0,
-        brokerCount: Object.keys(ev.brokers).length,
-        quotes: ev.brokers,
-      },
+    const prevPrice = lastPriceBySymbol.get(symbol) ?? price;
+    const delta = Math.abs(price - prevPrice);
+    lastPriceBySymbol.set(symbol, price);
+
+    const brokerEntries = Object.values(ev.brokers);
+    const brokerCount = brokerEntries.length;
+
+    // 3社間の価格一致度から相関スコア (0.0 ~ 1.0) を算出
+    const avgSpread =
+      brokerCount > 0
+        ? brokerEntries.reduce((acc, b) => acc + b.spread, 0) / brokerCount
+        : 0.0001;
+    const gapRatio = avgSpread > 0 ? Math.abs(ev.crossSpread) / avgSpread : 0;
+    const corrScore = Number(Math.max(0, Math.min(1, 1 - gapRatio * 0.25)).toFixed(3));
+
+    // スプレッド乖離と価格変動からフロー属性を分類
+    let aggressiveSide: BrokerRawTick["aggressiveSide"] = "RETAIL";
+    if (ev.crossSpread < 0) {
+      aggressiveSide = "LIQ_CASCADE";
+    } else if (delta > 0 && brokerCount >= 3 && corrScore >= 0.85) {
+      aggressiveSide = "INSTITUTIONAL";
+    }
+
+    const tick: BrokerRawTick = {
+      src: "CTRADER",
+      symbol,
+      price,
+      corrScore,
+      aggressiveSide,
     };
 
-    // ssot-anchor の adapter / anker / sorter へそのままパイプ渡しする NDJSON 出力
-    process.stdout.write(`${JSON.stringify(signal)}\n`);
+    process.stdout.write(`${JSON.stringify(tick)}\n`);
   }
 }
 
