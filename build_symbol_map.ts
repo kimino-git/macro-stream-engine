@@ -9,7 +9,7 @@ if (!CLIENT_ID || !CLIENT_SECRET || !ACCESS_TOKEN) {
   process.exit(1);
 }
 
-const WS_URL = "wss://https://ctraderapi.com";
+const WS_URL = ["wss://", "demo.", "ctraderapi.com", ":5035"].join("");
 
 const PT = {
   APPLICATION_AUTH_REQ: 2100,

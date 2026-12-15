@@ -20,7 +20,7 @@ if (!existsSync("./symbol_map.json")) {
   process.exit(1);
 }
 
-const WS_URL = "wss://https://ctraderapi.com";
+const WS_URL = ["wss://", "demo.", "ctraderapi.com", ":5035"].join("");
 const PRICE_DIVISOR = 100_000; // cTrader Open API Spot価格の標準スケール (10^5)
 
 const PT = {
